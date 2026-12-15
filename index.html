@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#24282f">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<title>Mes scénarios</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;display:flex;flex-direction:column;height:100vh;font-family:"Segoe UI",system-ui,sans-serif;background:#e8e6e1;color:#222}
+header{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:8px 12px;background:#24282f;color:#fff}
+button,select{font:inherit;font-size:13px;padding:5px 11px;border:1px solid #c8c6c0;border-radius:6px;background:#fff;color:#222;cursor:pointer}
+button:hover{background:#eef3ff}button:disabled{opacity:.4;cursor:default}
+#name{margin:0 10px}
+.info{font-size:12px;color:#b9c0cc}
+#status{margin-left:auto}
+.err{color:#ff8b8b!important;font-weight:600}
+main{flex:1;display:flex;min-height:0}
+nav{width:270px;overflow:auto;background:#f6f5f2;border-right:1px solid #d5d3cd;padding:10px}
+.sc{padding:7px 9px;margin-bottom:5px;background:#fff;border:1px solid #dddbd5;border-radius:6px;font-size:12px;cursor:grab;text-transform:uppercase}
+.sc.over{border-top:3px solid #2563eb}
+#end{height:40px}#end.over{border-top:3px solid #2563eb}
+#wrap{flex:1;overflow:auto;padding:24px}
+#page{background:#fff;width:21cm;min-height:29.7cm;margin:auto;padding:2.5cm 2.5cm 2.5cm 3.8cm;font:12pt/12pt "Courier Prime","Courier New",Courier,monospace;box-shadow:0 2px 12px #0002;counter-reset:s}
+.b{outline:none;white-space:pre-wrap;overflow-wrap:break-word;min-height:12pt}
+.b:focus{background:#f1f6ff}
+.scene{font-weight:bold;text-transform:uppercase;margin-top:24pt;counter-increment:s}
+.scene:first-child{margin-top:0}
+.scene::before{content:counter(s) ". "}
+.action{margin-top:12pt}
+.character{margin-top:12pt;margin-left:6cm;text-transform:uppercase}
+.paren{margin-left:4.5cm;width:6cm}
+.dialogue{margin-left:3cm;width:9cm}
+.transition{margin-top:12pt;text-align:right;text-transform:uppercase}
+#start{position:fixed;inset:0;background:#e8e6e1;overflow:auto;padding:48px 16px}
+#start[hidden],#rebak[hidden]{display:none}
+.box{max-width:540px;margin:auto;background:#fff;padding:28px;border-radius:12px;box-shadow:0 2px 14px #0002}
+.box h2{margin-top:0}
+.rec{display:flex;gap:6px;margin-bottom:6px}.rec button:first-child{flex:1;text-align:left;padding:10px 12px}
+.box .info{color:#666}
+#msg{color:#b00020}
+</style>
+</head>
+<body>
+<header>
+<button id="home">Mes scénarios</button>
+<b id="name"></b>
+<select id="type" title="Type du bloc (Tab)"></select>
+<button id="undo" title="Ctrl+Z">↶ Annuler</button>
+<button id="redo" title="Ctrl+Y">↷ Rétablir</button>
+<button id="docx">Exporter Word</button>
+<button id="pdf">Exporter PDF</button>
+<button id="rebak" hidden>Réactiver les backups</button>
+<span id="status" class="info"></span>
+<span id="bakinfo" class="info"></span>
+</header>
+<main><nav><div id="list"></div><div id="end"></div></nav><div id="wrap"><div id="page"></div></div></main>
+<div id="start">
+<div class="box">
+<h2>Mes scénarios</h2>
+<div id="recent"></div>
+<p><button id="new">Nouveau scénario</button> <button id="open">Ouvrir un fichier .fdx</button></p>
+<hr>
+<p><button id="dir">Choisir le dossier de backups</button> <span id="dirname" class="info"></span></p>
+<p id="msg"></p>
+</div>
+</div>
+<script>
+const TYPES={scene:'Séquence',action:'Action',character:'Personnage',paren:'Didascalie',dialogue:'Dialogue',transition:'Transition'};
+const FDX={scene:'Scene Heading',action:'Action',character:'Character',paren:'Parenthetical',dialogue:'Dialogue',transition:'Transition'};
+const NEXT={scene:'action',action:'action',character:'dialogue',paren:'dialogue',dialogue:'character',transition:'scene'};
+const UPPER=new Set(['scene','character','transition']);
+const BACKUP_EVERY=20*60*1000, BACKUP_MAX=10;
+const $=id=>document.getElementById(id), page=$('page');
+let blocks=[{t:'scene',x:''}], cur=0, fileHandle=null, dirHandle=null;
+let savedData='', lastDisk='', timer=null, queue=Promise.resolve();
+const say=(m,err)=>{$('status').textContent=m;$('status').className=err?'err':'info';$('msg').textContent=err&&!$('start').hidden?m:''};
+const fail=e=>{if(e.name!=='AbortError')say('Échec : '+e.message,true)};
+const shown=b=>UPPER.has(b.t)?b.x.toLocaleUpperCase('fr'):b.t==='paren'&&b.x&&!b.x.startsWith('(')?'('+b.x+')':b.x;
+const xml=s=>s.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g,'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+
+// ---------- Format .fdx ----------
+function toFdx(){
+  let n=0;
+  return '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>\n<FinalDraft DocumentType="Script" Template="No" Version="1">\n<Content>\n'+
+    blocks.map(b=>`<Paragraph Type="${FDX[b.t]}"${b.t==='scene'?` Number="${++n}"`:''}><Text>${xml(shown(b))}</Text></Paragraph>`).join('\n')+
+    '\n</Content>\n</FinalDraft>\n';
+}
+function fromFdx(text){
+  const doc=new DOMParser().parseFromString(text,'application/xml'), root=doc.documentElement;
+  const content=root.nodeName==='FinalDraft'&&[...root.children].find(e=>e.nodeName==='Content');
+  if(doc.querySelector('parsererror')||!content)throw new Error('fichier .fdx non reconnu');
+  const back=Object.fromEntries(Object.entries(FDX).map(([k,v])=>[v,k])), out=[];
+  const read=p=>{
+    const dual=[...p.children].find(e=>e.nodeName==='DualDialogue');
+    if(dual)return [...dual.children].filter(e=>e.nodeName==='Paragraph').forEach(read);
+    out.push({t:back[p.getAttribute('Type')]||'action',x:[...p.children].filter(e=>e.nodeName==='Text').map(e=>e.textContent).join('').replace(/\n/g,' ')});
+  };
+  [...content.children].filter(e=>e.nodeName==='Paragraph').forEach(read);
+  return out.length?out:[{t:'scene',x:''}];
+}
+
+// ---------- Annuler / rétablir ----------
+let undoStack=[], redoStack=[], state=null, lastKey='', lastTime=0, burst=0;
+const snap=(i,p)=>({b:JSON.stringify(blocks),i,p});
+function resetHistory(){undoStack=[];redoStack=[];state=snap(0,0);lastKey='';buttons()}
+function buttons(){$('undo').disabled=!undoStack.length;$('redo').disabled=!redoStack.length}
+// key : les frappes rapprochées dans un même bloc forment une seule étape
+function changed(i,p,key=''){
+  const now=Date.now();
+  if(!key||key!==lastKey||now-lastTime>1000||now-burst>5000){undoStack.push(state);if(undoStack.length>500)undoStack.shift();burst=now}
+  lastKey=key;lastTime=now;redoStack=[];state=snap(i,p);buttons();dirtied();
+}
+function travel(from,to){
+  if(!from.length)return;
+  to.push(state);state=from.pop();blocks=JSON.parse(state.b);lastKey='';
+  buttons();dirtied();render(Math.min(state.i,blocks.length-1),state.p);
+}
+const undo=()=>travel(undoStack,redoStack), redo=()=>travel(redoStack,undoStack);
+
+// ---------- Édition ----------
+function render(focus,pos){
+  page.innerHTML='';
+  blocks.forEach((b,i)=>{
+    const d=document.createElement('div');
+    d.className='b '+b.t;d.contentEditable='true';d.textContent=b.x;
+    d.onfocus=()=>{cur=i;$('type').value=b.t};
+    d.oninput=()=>{b.x=d.textContent;changed(i,offsets(d)[0],'t'+i)};
+    d.onkeydown=e=>key(e,i,d);
+    d.onbeforeinput=e=>{if(e.inputType.startsWith('history'))e.preventDefault()};
+    d.onpaste=e=>{e.preventDefault();document.execCommand('insertText',false,e.clipboardData.getData('text/plain').replace(/\s*\n\s*/g,' '))};
+    page.appendChild(d);
+  });
+  drawList();
+  if(focus!==undefined)place(focus,pos);
+}
+function place(i,pos){
+  const d=page.children[i];if(!d)return;
+  d.focus();
+  const n=d.firstChild||d;
+  getSelection().collapse(n,d.firstChild?Math.min(pos??n.textContent.length,n.textContent.length):0);
+}
+function offsets(d){
+  const s=getSelection();
+  if(!s.rangeCount||!d.contains(s.anchorNode))return [0,0];
+  const r=s.getRangeAt(0), a=r.cloneRange();
+  a.selectNodeContents(d);a.setEnd(r.startContainer,r.startOffset);
+  const n=a.toString().length;return [n,n+r.toString().length];
+}
+function setType(i,t){const p=offsets(page.children[i])[0];blocks[i].t=t;changed(i,p);render(i,p)}
+function key(e,i,d){
+  if(e.isComposing||e.ctrlKey||e.metaKey)return;
+  const keys=Object.keys(TYPES), b=blocks[i];
+  if(e.key==='Tab'){e.preventDefault();setType(i,keys[(keys.indexOf(b.t)+(e.shiftKey?keys.length-1:1))%keys.length]);return}
+  const [s,end]=offsets(d);
+  if(e.key==='Enter'){
+    e.preventDefault();
+    const after=b.x.slice(end);b.x=b.x.slice(0,s);
+    blocks.splice(i+1,0,{t:after?b.t:NEXT[b.t],x:after});
+    changed(i+1,0);render(i+1,0);
+  }else if(e.key==='Backspace'&&s===0&&end===0&&i>0){
+    e.preventDefault();
+    const p=blocks[i-1].x.length;blocks[i-1].x+=b.x;blocks.splice(i,1);
+    changed(i-1,p);render(i-1,p);
+  }else if(e.key==='ArrowUp'&&s===0&&i>0){e.preventDefault();place(i-1)}
+  else if(e.key==='ArrowDown'&&s===b.x.length&&i<blocks.length-1){e.preventDefault();place(i+1,0)}
+}
+
+// ---------- Liste des séquences ----------
+function split(){
+  const head=[],scenes=[];
+  blocks.forEach(b=>{if(b.t==='scene')scenes.push([b]);else (scenes.length?scenes[scenes.length-1]:head).push(b)});
+  return {head,scenes};
+}
+let dragged=null;
+function drawList(){
+  const list=$('list');list.innerHTML='';
+  split().scenes.forEach((sc,i)=>{
+    const d=document.createElement('div');d.className='sc';d.draggable=true;
+    d.textContent=(i+1)+'. '+(sc[0].x||'(sans titre)');
+    d.onclick=()=>{const k=blocks.indexOf(sc[0]);place(k);page.children[k].scrollIntoView({block:'start'})};
+    d.ondragstart=e=>{dragged=i;e.dataTransfer.setData('text','')};
+    drop(d,i);list.appendChild(d);
+  });
+}
+function drop(el,to){
+  el.ondragover=e=>{e.preventDefault();el.classList.add('over')};
+  el.ondragleave=()=>el.classList.remove('over');
+  el.ondrop=e=>{
+    e.preventDefault();el.classList.remove('over');
+    const {head,scenes}=split(), dest=to??scenes.length;
+    if(dragged===null||dragged===dest)return;
+    const [m]=scenes.splice(dragged,1);
+    scenes.splice(dest>dragged?dest-1:dest,0,m);
+    blocks=head.concat(...scenes);dragged=null;changed(blocks.indexOf(m[0]),0);render();
+  };
+}
+drop($('end'),null);
+
+// ---------- Enregistrement ----------
+const dirty=()=>!!fileHandle&&JSON.stringify(blocks)!==savedData;
+function dirtied(){drawList();say('Modifications en cours…');clearTimeout(timer);timer=setTimeout(save,1500)}
+const save=()=>queue=queue.then(write);
+async function put(h,content){const w=await h.createWritable();await w.write(content);await w.close()}
+async function write(){
+  if(!dirty())return true;
+  const h=fileHandle, now=JSON.stringify(blocks), text=toFdx();
+  try{
+    // Fichier modifié ailleurs (autre fenêtre, drive) : on n'écrase pas
+    const disk=await (await h.getFile()).text();
+    if(disk!==lastDisk&&disk!==text)throw new Error('le fichier a été modifié ailleurs. Copie ton texte récent, puis rouvre le fichier.');
+    await put(h,text);savedData=now;lastDisk=text;
+    say('Enregistré à '+new Date().toLocaleTimeString('fr-FR'));return true;
+  }catch(e){say('NON ENREGISTRÉ : '+e.message,true);return false}
+}
+setInterval(save,20000);
+
+// ---------- Backups : 10 par scénario, toutes les 20 minutes ----------
+const stamp=()=>{const d=new Date(),p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}_${p(d.getHours())}h${p(d.getMinutes())}m${p(d.getSeconds())}`};
+let bakTimer=null;
+function scheduleBackups(){clearInterval(bakTimer);bakTimer=setInterval(()=>queue=queue.then(backup),BACKUP_EVERY)}
+async function backup(){
+  if(!fileHandle)return;
+  const info=$('bakinfo');$('rebak').hidden=true;info.className='info';
+  if(!dirHandle){info.textContent='Backups : aucun dossier choisi';return}
+  try{
+    if(await dirHandle.queryPermission({mode:'readwrite'})!=='granted'){info.textContent='Backups en pause';$('rebak').hidden=false;return}
+    const base=fileHandle.name.replace(/\.fdx$/i,''), esc=base.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    // Seuls les fichiers nommés comme nos backups peuvent être supprimés
+    const mine=new RegExp('^'+esc+'__\\d{4}-\\d\\d-\\d\\d_\\d\\dh\\d\\dm\\d\\d\\.fdx$');
+    const names=[];for await(const n of dirHandle.keys())if(mine.test(n))names.push(n);
+    names.sort();
+    const text=toFdx(), last=names[names.length-1];
+    if(!last||await (await (await dirHandle.getFileHandle(last)).getFile()).text()!==text){
+      const n=base+'__'+stamp()+'.fdx';
+      await put(await dirHandle.getFileHandle(n,{create:true}),text);
+      if(!names.includes(n))names.push(n);
+      while(names.length>BACKUP_MAX)await dirHandle.removeEntry(names.shift());
+    }
+    info.textContent='Backups actifs ('+names.length+'/'+BACKUP_MAX+')';
+  }catch(e){info.textContent='Backup impossible : '+e.message;info.className='err'}
+}
+async function allow(h){
+  const o={mode:'readwrite'};
+  try{return await h.queryPermission(o)==='granted'||await h.requestPermission(o)==='granted'}catch(e){return false}
+}
+
+// ---------- Récents ----------
+const db=new Promise((ok,ko)=>{const r=indexedDB.open('scenario-fdx',1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>ok(r.result);r.onerror=()=>ko(r.error)});
+async function store(mode,fn){const d=await db;return new Promise((ok,ko)=>{const t=d.transaction('kv',mode),r=fn(t.objectStore('kv'));t.oncomplete=()=>ok(r.result);t.onerror=()=>ko(t.error)})}
+const get=async k=>{try{return await store('readonly',o=>o.get(k))}catch(e){}};
+const keep=(k,v)=>store('readwrite',o=>o.put(v,k)).catch(()=>say('Impossible de mémoriser ce choix',true));
+const recents=async()=>await get('recent')||[];
+async function without(h){const out=[];for(const r of await recents())if(!await r.h.isSameEntry(h))out.push(r);return out}
+
+async function start(h,text){
+  blocks=fromFdx(text);fileHandle=h;lastDisk=text;savedData=JSON.stringify(blocks);resetHistory();
+  await keep('recent',[{h,date:Date.now()},...await without(h)].slice(0,10));
+  $('start').hidden=true;$('name').textContent=document.title=h.name.replace(/\.fdx$/i,'');
+  render(0);say('Enregistrement automatique actif');
+  scheduleBackups();queue=queue.then(backup);
+}
+async function openHandle(h){
+  try{
+    if(!await allow(h))return say('Autorisation refusée',true);
+    if(dirHandle)await allow(dirHandle);
+    await start(h,await (await h.getFile()).text());
+  }catch(e){say('Impossible d’ouvrir « '+h.name+' » : '+(e.name==='NotFoundError'?'fichier déplacé ou supprimé':e.message),true)}
+}
+const types=[{description:'Scénario (.fdx)',accept:{'application/xml':['.fdx']}}];
+$('new').onclick=async()=>{
+  try{
+    const h=await showSaveFilePicker({suggestedName:'scenario.fdx',types});
+    blocks=[{t:'scene',x:''}];const text=toFdx();await put(h,text);await start(h,text);
+  }catch(e){fail(e)}
+};
+$('open').onclick=async()=>{try{const [h]=await showOpenFilePicker({types});await openHandle(h)}catch(e){fail(e)}};
+async function home(){
+  clearTimeout(timer);
+  if(!await save()&&!confirm('Les dernières modifications ne sont pas enregistrées. Quitter quand même ?'))return;
+  fileHandle=null;clearInterval(bakTimer);document.title='Mes scénarios';
+  $('start').hidden=false;$('msg').textContent='';
+  const box=$('recent');box.innerHTML='';
+  for(const r of await recents()){
+    const row=document.createElement('div');row.className='rec';
+    const b=document.createElement('button');b.textContent=r.h.name.replace(/\.fdx$/i,'')+' — '+new Date(r.date).toLocaleDateString('fr-FR');
+    b.onclick=()=>openHandle(r.h);
+    const x=document.createElement('button');x.textContent='×';x.title='Retirer de la liste (le fichier reste sur le disque)';
+    x.onclick=async()=>{await keep('recent',await without(r.h));row.remove()};
+    row.append(b,x);box.appendChild(row);
+  }
+}
+const showDir=()=>$('dirname').textContent=dirHandle?'Dossier : '+dirHandle.name:'Aucun dossier choisi';
+$('dir').onclick=async()=>{try{dirHandle=await showDirectoryPicker({mode:'readwrite'});await keep('dir',dirHandle);showDir()}catch(e){fail(e)}};
+$('rebak').onclick=async()=>{if(await allow(dirHandle))queue=queue.then(backup)};
+$('home').onclick=home;
+
+// ---------- Mise en page commune aux exports (standard, A4) ----------
+// left et width en cm depuis la marge gauche, before en lignes
+const LAYOUT={scene:{left:0,width:14.7,before:2},action:{left:0,width:14.7,before:1},character:{left:6,width:8.7,before:1},paren:{left:4.5,width:6,before:0},dialogue:{left:3,width:9,before:0},transition:{left:0,width:14.7,before:1,right:true}};
+function numbered(){let n=0;return blocks.map(b=>({t:b.t,x:b.t==='scene'?++n+'. '+shown(b):shown(b)}))}
+function download(data,type,name){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000)}
+const baseName=()=>fileHandle.name.replace(/\.fdx$/i,'');
+
+// ---------- PDF (police Courier intégrée aux lecteurs PDF) ----------
+const CP1252={'€':128,'‚':130,'ƒ':131,'„':132,'…':133,'†':134,'‡':135,'ˆ':136,'‰':137,'Š':138,'‹':139,'Œ':140,'Ž':142,'‘':145,'’':146,'“':147,'”':148,'•':149,'–':150,'—':151,'˜':152,'™':153,'š':154,'›':155,'œ':156,'ž':158,'Ÿ':159,' ':160};
+const ansi=s=>[...s.normalize('NFC')].map(c=>{const n=c.charCodeAt(0);return CP1252[c]?String.fromCharCode(CP1252[c]):n>=32&&n<256?c:n===9?' ':'?'}).join('');
+function wrap(text,cols){
+  // Espaces insécables pour ne pas renvoyer seuls « ? ! : ; » à la ligne
+  const words=text.replace(/ (?=[?!:;»])/g,' ').replace(/« /g,'« ').split(' ');
+  const lines=[];let l=null;
+  for(let w of words){
+    if(l!==null&&l.length+1+w.length<=cols){l+=' '+w;continue}
+    if(l!==null)lines.push(l);
+    while(w.length>cols){lines.push(w.slice(0,cols));w=w.slice(cols)}
+    l=w;
+  }
+  lines.push(l||'');return lines;
+}
+function paginate(){
+  const CM=72/2.54, items=numbered().filter(b=>b.x.trim()).map(b=>({...b,l:LAYOUT[b.t],lines:wrap(b.x,Math.floor(LAYOUT[b.t].width*CM/7.2))}));
+  // Un groupe reste sur la même page : réplique complète, et séquence avec ce qui la suit
+  const groups=[];
+  items.forEach(it=>{
+    const g=groups[groups.length-1], prev=g&&g[g.length-1].t;
+    if(g&&(((it.t==='paren'||it.t==='dialogue')&&['character','paren','dialogue'].includes(prev))||prev==='scene'))g.push(it);
+    else groups.push([it]);
+  });
+  const MAX=Math.floor((841.89-2*2.5*CM)/12), pages=[[]];let row=0;
+  const next=()=>{pages.push([]);row=0};
+  for(const g of groups){
+    const size=g.reduce((n,it,k)=>n+it.lines.length+(k?it.l.before:0),0);
+    if(row&&row+g[0].l.before+size>MAX&&(size<=MAX||row+g[0].l.before+3>MAX))next();
+    for(const it of g){
+      if(row)row+=it.l.before;
+      for(const line of it.lines){if(row>=MAX)next();pages[pages.length-1].push({row:row++,line,it})}
+    }
+  }
+  return pages;
+}
+function toPdf(){
+  const CM=72/2.54, W=595.28, H=841.89, pages=paginate();
+  const objs=['<</Type/Catalog/Pages 2 0 R>>','','<</Type/Font/Subtype/Type1/BaseFont/Courier/Encoding/WinAnsiEncoding>>','<</Type/Font/Subtype/Type1/BaseFont/Courier-Bold/Encoding/WinAnsiEncoding>>'];
+  const kids=[], esc=s=>s.replace(/[\\()]/g,'\\$&');
+  const at=(x,y,s,f)=>`BT /F${f} 12 Tf ${x.toFixed(2)} ${y.toFixed(2)} Td (${esc(s)}) Tj ET\n`;
+  pages.forEach((p,n)=>{
+    let c=n?at(W-2.5*CM-(String(n+1).length+1)*7.2,H-1.5*CM,(n+1)+'.',1):'';
+    for(const {row,line,it} of p){
+      const s=ansi(line), x=3.8*CM+(it.l.right?it.l.width*CM-s.length*7.2:it.l.left*CM);
+      c+=at(x,H-2.5*CM-10-row*12,s,it.t==='scene'?2:1);
+    }
+    const id=objs.length+1;kids.push(id+' 0 R');
+    objs.push(`<</Type/Page/Parent 2 0 R/MediaBox[0 0 ${W} ${H}]/Resources<</Font<</F1 3 0 R/F2 4 0 R>>>>/Contents ${id+1} 0 R>>`,`<</Length ${c.length}>>\nstream\n${c}endstream`);
+  });
+  objs[1]=`<</Type/Pages/Kids[${kids.join(' ')}]/Count ${kids.length}>>`;
+  let out='%PDF-1.4\n';const off=[];
+  objs.forEach((o,i)=>{off.push(out.length);out+=`${i+1} 0 obj\n${o}\nendobj\n`});
+  const x=out.length;
+  out+=`xref\n0 ${objs.length+1}\n0000000000 65535 f \n`+off.map(o=>String(o).padStart(10,'0')+' 00000 n \n').join('')+`trailer\n<</Size ${objs.length+1}/Root 1 0 R>>\nstartxref\n${x}\n%%EOF`;
+  return Uint8Array.from(out,c=>c.charCodeAt(0));
+}
+
+// ---------- Word (.docx = archive zip de fichiers XML) ----------
+const CRC=Array.from({length:256},(_,n)=>{for(let k=0;k<8;k++)n=n&1?0xEDB88320^(n>>>1):n>>>1;return n>>>0});
+const crc=d=>{let c=~0;for(const b of d)c=CRC[(c^b)&255]^(c>>>8);return ~c>>>0};
+function zip(files){
+  const enc=new TextEncoder(), parts=[], dir=[];let off=0;
+  const bin=(...f)=>{const a=[];for(const [v,n] of f)for(let i=0;i<n;i++)a.push((v>>>(8*i))&255);return Uint8Array.from(a)};
+  for(const [name,text] of files){
+    const n=enc.encode(name), d=enc.encode(text), common=[[20,2],[0,2],[0,2],[0,2],[0x21,2],[crc(d),4],[d.length,4],[d.length,4],[n.length,2],[0,2]];
+    parts.push(bin([0x04034b50,4],...common),n,d);
+    dir.push(bin([0x02014b50,4],[20,2],...common,[0,2],[0,2],[0,2],[0,4],[off,4]),n);
+    off+=30+n.length+d.length;
+  }
+  const size=dir.reduce((s,a)=>s+a.length,0);
+  return new Blob([...parts,...dir,bin([0x06054b50,4],[0,2],[0,2],[files.length,2],[files.length,2],[size,4],[off,4],[0,2])]);
+}
+function toDocx(){
+  const tw=cm=>Math.round(cm*567);
+  const W='xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+  const HEAD='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+  const styles=Object.entries(LAYOUT).map(([t,l])=>`<w:style w:type="paragraph" w:styleId="${t}"><w:name w:val="${TYPES[t]}"/><w:next w:val="${NEXT[t]}"/><w:qFormat/><w:pPr>${t==='scene'||t==='character'||t==='paren'?'<w:keepNext/>':''}<w:spacing w:before="${l.before*240}" w:after="0" w:line="240" w:lineRule="exact"/><w:ind w:left="${tw(l.left)}" w:right="${tw(14.7-l.left-l.width)}"/>${l.right?'<w:jc w:val="right"/>':''}</w:pPr><w:rPr>${t==='scene'?'<w:b/>':''}${UPPER.has(t)?'<w:caps/>':''}</w:rPr></w:style>`).join('');
+  const body=numbered().map(b=>`<w:p><w:pPr><w:pStyle w:val="${b.t}"/></w:pPr><w:r><w:t xml:space="preserve">${xml(b.x.replace(/ (?=[?!:;»])/g,'\u00a0').replace(/« /g,'«\u00a0'))}</w:t></w:r></w:p>`).join('');
+  const rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships/', ct='application/vnd.openxmlformats-officedocument.wordprocessingml.';
+  return zip([
+    ['[Content_Types].xml',`${HEAD}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="${ct}document.main+xml"/><Override PartName="/word/styles.xml" ContentType="${ct}styles+xml"/><Override PartName="/word/header1.xml" ContentType="${ct}header+xml"/></Types>`],
+    ['_rels/.rels',`${HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}officeDocument" Target="word/document.xml"/></Relationships>`],
+    ['word/_rels/document.xml.rels',`${HEAD}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${rel}styles" Target="styles.xml"/><Relationship Id="rId2" Type="${rel}header" Target="header1.xml"/></Relationships>`],
+    ['word/styles.xml',`${HEAD}<w:styles ${W}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Courier New" w:hAnsi="Courier New" w:cs="Courier New"/><w:sz w:val="24"/><w:lang w:val="fr-FR"/></w:rPr></w:rPrDefault></w:docDefaults>${styles}</w:styles>`],
+    ['word/header1.xml',`${HEAD}<w:hdr ${W}><w:p><w:pPr><w:jc w:val="right"/></w:pPr><w:fldSimple w:instr="PAGE"><w:r><w:t>2</w:t></w:r></w:fldSimple><w:r><w:t>.</w:t></w:r></w:p></w:hdr>`],
+    ['word/document.xml',`${HEAD}<w:document ${W}><w:body>${body}<w:sectPr><w:headerReference w:type="default" r:id="rId2"/><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="${tw(2.5)}" w:right="${tw(2.5)}" w:bottom="${tw(2.5)}" w:left="${tw(3.8)}" w:header="708" w:footer="708" w:gutter="0"/><w:titlePg/></w:sectPr></w:body></w:document>`]
+  ]);
+}
+$('pdf').onclick=()=>{download(toPdf(),'application/pdf',baseName()+'.pdf');say('PDF dans tes Téléchargements')};
+$('docx').onclick=()=>{download(toDocx(),'application/vnd.openxmlformats-officedocument.wordprocessingml.document',baseName()+'.docx');say('Word dans tes Téléchargements')};
+
+// ---------- Démarrage ----------
+for(const [k,v] of Object.entries(TYPES))$('type').add(new Option(v,k));
+$('type').onchange=e=>{place(cur);setType(cur,e.target.value)};
+$('undo').onclick=undo;$('redo').onclick=redo;
+addEventListener('keydown',e=>{
+  if(!(e.ctrlKey||e.metaKey)||e.altKey)return;
+  const k=e.key.toLowerCase();
+  if(!['s','z','y'].includes(k))return;
+  e.preventDefault();
+  if(!fileHandle)return;
+  if(k==='s')save();else if(k==='y'||e.shiftKey)redo();else undo();
+});
+addEventListener('beforeunload',e=>{if(dirty()){save();e.preventDefault()}});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)save()});
+(async()=>{
+  dirHandle=await get('dir')||null;showDir();await home();
+  if(!window.showSaveFilePicker){$('new').disabled=$('open').disabled=$('dir').disabled=true;say('Ouvre ce fichier avec Chrome ou Edge.',true)}
+})();
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
